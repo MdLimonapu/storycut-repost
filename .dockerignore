@@ -1,0 +1,11 @@
+.venv
+**/__pycache__
+**/*.pyc
+.git
+frontend/node_modules
+frontend/dist
+data
+*.mp4
+*.wav
+.pytest_cache
+.env
