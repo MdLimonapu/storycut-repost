@@ -93,7 +93,7 @@ def access_token(now=None):
 def container_params(video_url, caption, token):
     return {"media_type": "REELS", "video_url": video_url, "caption": caption or "", "share_to_feed": "true", "access_token": token}
 
-def upload(path: Path, title: str, caption: str, public_url: str, poll=5, tries=120):
+def upload(path: Path, title: str, caption: str, public_url: str, poll=3, tries=200):
     tok, uid = access_token()
     if not public_url.startswith("https://"):
         raise RuntimeError("Instagram needs a public https URL to fetch the video – set PUBLIC_BASE_URL (cloudflared/ngrok tunnel) in Settings")

@@ -12,17 +12,20 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config
+from .ig_encode import probe_facts
 log = logging.getLogger("storycut.repost")
 
 PLATFORMS = ("youtube", "instagram")
 # Cap the short side. height<=1080 rejects 720x1280 and 1080x1920 reels.
 YTDLP_FORMAT = (
+    "bv*[vcodec^=avc1][ext=mp4][width<=1080]+ba[acodec^=mp4a]/b[vcodec^=avc1][ext=mp4][width<=1080]/"
     "bv*[ext=mp4][width<=1080]+ba[ext=m4a]/b[ext=mp4][width<=1080]/"
     "bv*[width<=1080]+ba/b[width<=1080]/b/bv*+ba/best"
 )
@@ -343,8 +346,10 @@ def _process(job_id: str) -> None:
     path = Path(job["file"]) if job.get("file") else None
     try:
         if path is None or not path.is_file():
-            _update(job_id, lambda row: row.update(phase="downloading", error=""))
+            _update(job_id, lambda row: row.update(phase="downloading", error="", step="Downloading video"))
+            t_dl = time.monotonic()
             path, info = _download(job["url"], job_id)
+            log.info("repost %s: downloaded in %.1fs", job_id, time.monotonic() - t_dl)
             caption = build_caption(info.get("description"), info.get("title"))
             if not _meaningful(caption):
                 caption = clean_title(_generate_caption(job["url"]))
@@ -361,18 +366,21 @@ def _process(job_id: str) -> None:
             caption = job.get("caption") or ""
             title = job.get("title") or youtube_title(caption)
         warning = _note_shape(path)
-        converted_path, converted = _to_shorts_format(path)
-        if converted:
-            path = converted_path
-            note = "Converted to Shorts format (1080x1920) before uploading."
+        _step(job_id, "Preparing video")
+        t0 = time.monotonic()
+        prepared, encoded = _prepare(path)
+        if encoded:
+            log.info("repost %s: prepared video in %.1fs", job_id, time.monotonic() - t0)
+            path = prepared
+            try:
+                f = probe_facts(path)
+                note = f"Prepared {f['width']}x{f['height']} Shorts/Reels file."
+            except Exception:
+                note = "Prepared the video for Shorts/Reels."
             warning = f"{note} {warning}".strip()
         if warning:
             log.info("repost %s: %s", job_id, warning)
         _update(job_id, lambda row, w=warning, f=str(path): row.update(warning=w, file=f))
-        active = [slot["platform"] for slot in job["platforms"] if slot["state"] not in {"skipped", "done"}]
-        if "instagram" in active:
-            path = _ensure_ig_codecs(path)
-            _update(job_id, lambda row: row.update(file=str(path)))
         _upload(job_id, path, title, caption)
     except Exception as exc:
         message = (str(exc).strip() or exc.__class__.__name__)[:500]
@@ -520,6 +528,19 @@ def _to_shorts_format(path: Path) -> tuple[Path, bool]:
     return out, out != path
 
 
+def _step(job_id: str, text: str) -> None:
+    _update(job_id, lambda row: row.update(step=text))
+
+
+
+
+def _prepare(path: Path) -> tuple[Path, bool]:
+    """One ffmpeg pass at most: vertical Shorts canvas + Instagram-compatible codecs, shared by both platforms."""
+    from .ig_encode import prepare_for_post
+
+    return prepare_for_post(path)
+
+
 def _ensure_ig_codecs(path: Path) -> Path:
     from .ig_encode import ensure_ig_codecs
 
@@ -540,10 +561,8 @@ def _upload(job_id: str, path: Path, title: str, caption: str) -> None:
     except Exception:
         duration = 0.0
     short_ok, short_msg = check_short(path)
-    for slot in job.get("platforms") or []:
-        if slot.get("state") in {"skipped", "done"}:
-            continue
-        name = slot["platform"]
+    def post_one(name: str) -> None:
+        started = time.monotonic()
         _update(job_id, lambda row, platform=name: _slot(row, platform).update(state="uploading", error=""))
         try:
             if name == "youtube":
@@ -578,6 +597,21 @@ def _upload(job_id: str, path: Path, title: str, caption: str) -> None:
                 job_id,
                 lambda row, platform=name, message=message[:500]: _slot(row, platform).update(state="error", error=message),
             )
+        release_issued()
+        log.info("repost %s %s finished in %.1fs", job_id, name, time.monotonic() - started)
+
+    todo = [slot["platform"] for slot in job.get("platforms") or [] if slot.get("state") not in {"skipped", "done"}]
+    _step(job_id, "Uploading to " + " and ".join({"youtube": "YouTube", "instagram": "Instagram"}.get(n, n) for n in todo))
+    if len(todo) > 1:
+        # YouTube and Instagram upload at the same time; each thread releases only its own public links.
+        workers = [threading.Thread(target=post_one, args=(n,), name=f"repost-{n}", daemon=True) for n in todo]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+    else:
+        for n in todo:
+            post_one(n)
     release_issued()
     with _lock:
         rows = _read()

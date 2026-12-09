@@ -17,6 +17,7 @@ type RepostJob = {
   phase: string
   error: string
   warning: string
+  step?: string
   caption: string
   title: string
   platforms: Slot[]
@@ -165,6 +166,7 @@ export function Repost() {
             <p className="break-all text-sm">{job.url}</p>
             <p className="mt-1 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
               {label(job.phase)}
+              {job.step && !["done", "failed"].includes(job.phase) ? ` · ${job.step}` : ""}
               {job.title ? ` · ${job.title}` : ""}
             </p>
             {job.warning && <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">{job.warning}</p>}

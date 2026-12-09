@@ -54,6 +54,7 @@ def probe_facts(path: Path) -> dict:
         "vcodec": str(video.get("codec_name") or ""),
         "profile": str(video.get("profile") or ""),
         "fps": fps,
+        "pix_fmt": str(video.get("pix_fmt") or ""),
         "acodec": str(audio.get("codec_name") or ""),
         "sample_rate": int(audio.get("sample_rate") or 0),
         "hasAudio": bool(audio),
@@ -78,7 +79,7 @@ def ensure_ig_codecs(path: Path) -> Path:
     except Exception:
         log.warning("could not read codecs for %s; leaving the file as it is", path)
         return path
-    if not needs_ig_encode(facts):
+    if _ig_compatible(facts):
         return path
     dest = path.with_name(path.stem + "-ig.mp4")
     log.info(
@@ -112,7 +113,7 @@ def ensure_ig_codecs(path: Path) -> Path:
             "-pix_fmt",
             "yuv420p",
             "-preset",
-            "veryfast",
+            "superfast",
             "-crf",
             "23",
             "-c:a",
@@ -131,8 +132,13 @@ def ensure_ig_codecs(path: Path) -> Path:
 
 SHORTS_WIDTH = 1080
 SHORTS_HEIGHT = 1920
+SMALL_WIDTH = 720
+SMALL_HEIGHT = 1280
 # 9:16 is 0.5625. Anything wider than 0.6 (4:5, square, landscape) is not Shorts-shaped.
 NON_VERTICAL_RATIO = 0.6
+# Render free is 0.1 CPU: superfast is faster (ultrafast drops to Baseline profile, which Reels reject) than veryfast for short clips.
+PRESET = "superfast"
+CRF = "26"
 
 
 def is_non_vertical(width: int, height: int) -> bool:
@@ -142,73 +148,69 @@ def is_non_vertical(width: int, height: int) -> bool:
     return width / height > NON_VERTICAL_RATIO
 
 
-def shorts_filter() -> str:
-    """Fast scale-and-pad to 1080x1920, no blurred background.
+def target_size(src_width: int) -> tuple[int, int]:
+    """720x1280 is enough for Shorts/Reels and much faster when the source is below 1080 wide."""
+    if 0 < src_width < SHORTS_WIDTH:
+        return SMALL_WIDTH, SMALL_HEIGHT
+    return SHORTS_WIDTH, SHORTS_HEIGHT
 
-    The old blurred-background filter split the video, scaled and
-    box-blurred a full 1080x1920 copy, then overlaid the original on
-    top. On Render free's shared CPU that made a 10 s landscape clip
-    take ~11 s to encode (2.5x slower than this filter, ~4.5 s).
-    Black bars are accepted by YouTube Shorts and Instagram Reels.
-    """
+
+def shorts_filter(width: int = SHORTS_WIDTH, height: int = SHORTS_HEIGHT) -> str:
+    """Blurred, scaled-and-cropped copy as background (built small, then enlarged); original fit to the width, centred."""
     return (
-        f"scale={SHORTS_WIDTH}:{SHORTS_HEIGHT}:force_original_aspect_ratio=decrease,"
-        f"pad={SHORTS_WIDTH}:{SHORTS_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
-        f"setsar=1,format=yuv420p"
+        f"[0:v]split=2[bg][fg];"
+        f"[bg]scale={width // 4}:{height // 4}:force_original_aspect_ratio=increase,"
+        f"crop={width // 4}:{height // 4},boxblur=6:1,scale={width}:{height}[bg];"
+        f"[fg]scale={width}:-2[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
     )
 
 
-def to_shorts_format(path: Path) -> Path:
-    """Return a 1080x1920 copy of a non-vertical video, or the file itself when it is already vertical."""
+def _ig_compatible(facts: dict) -> bool:
+    return not needs_ig_encode(facts) and facts.get("pix_fmt", "yuv420p") in {"", "yuv420p"}
+
+
+def prepare_for_post(path: Path) -> tuple[Path, bool]:
+    """One ffmpeg pass at most, producing a file both YouTube Shorts and Instagram Reels accept.
+
+    Returns (path, encoded). A vertical H.264/AAC file that Instagram accepts is returned unchanged
+    (stream copy: nothing is re-encoded).
+    """
     try:
         facts = probe_facts(path)
     except Exception:
-        log.warning("could not probe %s for orientation", path)
-        return path
-    if not is_non_vertical(facts.get("width", 0), facts.get("height", 0)):
-        return path
-    dest = path.with_name(path.stem + "-shorts.mp4")
+        log.warning("could not probe %s; leaving the file as it is", path)
+        return path, False
+    non_vertical = is_non_vertical(facts.get("width", 0), facts.get("height", 0))
+    if not non_vertical and _ig_compatible(facts):
+        return path, False
+    dest = path.with_name(path.stem + "-post.mp4")
     if dest.is_file() and dest.stat().st_size > 0:
-        return dest
-    log.info("converting %s (%sx%s) to 1080x1920 Shorts format", path.name, facts.get("width"), facts.get("height"))
-    run_ffmpeg(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-            "-i",
-            str(path),
-            "-vf",
-            shorts_filter(),
-            "-map",
-            "0:v",
-            "-map",
-            "0:a?",
-            "-c:v",
-            "libx264",
-            "-profile:v",
-            "main",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-threads",
-            "2",
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            str(dest),
-        ]
+        return dest, True
+    width, height = target_size(facts.get("width", 0))
+    log.info(
+        "preparing %s (%sx%s %.0ffps %s) for posting: %s",
+        path.name, facts.get("width"), facts.get("height"), facts.get("fps", 0), facts.get("vcodec"),
+        f"convert to {width}x{height} Shorts format" if non_vertical else "re-encode for Instagram",
     )
-    return dest
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
+           "-filter_complex_threads", "1", "-i", str(path)]
+    if non_vertical:
+        cmd += ["-filter_complex", shorts_filter(width, height), "-map", "[v]", "-map", "0:a?"]
+    else:
+        vf = "fps=30" if facts.get("fps", 0) > 30.5 else ""
+        if facts.get("width", 0) > 1080:
+            vf = "scale=1080:-2" + ("," + vf if vf else "")
+        if vf:
+            cmd += ["-vf", vf]
+    if facts.get("fps", 0) > 30.5 and non_vertical:
+        cmd += ["-r", "30"]
+    cmd += ["-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p", "-preset", PRESET, "-crf", CRF,
+            "-threads", "1", "-c:a", "aac", "-ar", "48000", "-b:a", "128k", "-movflags", "+faststart", str(dest)]
+    run_ffmpeg(cmd)
+    return dest, True
+
+
+def to_shorts_format(path: Path) -> Path:
+    """Kept for callers that only want the vertical conversion."""
+    return prepare_for_post(path)[0]
