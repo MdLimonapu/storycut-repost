@@ -143,13 +143,18 @@ def is_non_vertical(width: int, height: int) -> bool:
 
 
 def shorts_filter() -> str:
-    """Blurred, scaled-and-cropped copy as background; original fit to 1080 wide, centred."""
+    """Fast scale-and-pad to 1080x1920, no blurred background.
+
+    The old blurred-background filter split the video, scaled and
+    box-blurred a full 1080x1920 copy, then overlaid the original on
+    top. On Render free's shared CPU that made a 10 s landscape clip
+    take ~11 s to encode (2.5x slower than this filter, ~4.5 s).
+    Black bars are accepted by YouTube Shorts and Instagram Reels.
+    """
     return (
-        f"[0:v]split=2[bg][fg];"
-        f"[bg]scale={SHORTS_WIDTH}:{SHORTS_HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={SHORTS_WIDTH}:{SHORTS_HEIGHT},boxblur=20:2[bg];"
-        f"[fg]scale={SHORTS_WIDTH}:-2[fg];"
-        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
+        f"scale={SHORTS_WIDTH}:{SHORTS_HEIGHT}:force_original_aspect_ratio=decrease,"
+        f"pad={SHORTS_WIDTH}:{SHORTS_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+        f"setsar=1,format=yuv420p"
     )
 
 
@@ -175,16 +180,12 @@ def to_shorts_format(path: Path) -> Path:
             "error",
             "-threads",
             "2",
-            "-filter_threads",
-            "1",
-            "-filter_complex_threads",
-            "1",
             "-i",
             str(path),
-            "-filter_complex",
+            "-vf",
             shorts_filter(),
             "-map",
-            "[v]",
+            "0:v",
             "-map",
             "0:a?",
             "-c:v",
