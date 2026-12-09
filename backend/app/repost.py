@@ -361,9 +361,14 @@ def _process(job_id: str) -> None:
             caption = job.get("caption") or ""
             title = job.get("title") or youtube_title(caption)
         warning = _note_shape(path)
+        converted_path, converted = _to_shorts_format(path)
+        if converted:
+            path = converted_path
+            note = "Converted to Shorts format (1080x1920) before uploading."
+            warning = f"{note} {warning}".strip()
         if warning:
-            log.warning("repost %s: %s", job_id, warning)
-            _update(job_id, lambda row: row.update(warning=warning))
+            log.info("repost %s: %s", job_id, warning)
+        _update(job_id, lambda row, w=warning, f=str(path): row.update(warning=w, file=f))
         active = [slot["platform"] for slot in job["platforms"] if slot["state"] not in {"skipped", "done"}]
         if "instagram" in active:
             path = _ensure_ig_codecs(path)
@@ -496,19 +501,23 @@ def _facts(path: Path) -> dict:
 
 
 def _note_shape(path: Path) -> str:
+    """Only the length is a warning now: non-vertical videos are converted to 1080x1920 before upload."""
     try:
         facts = _facts(path)
     except Exception as exc:
         log.warning("could not probe repost video: %s", exc)
-        return "Could not check length or orientation; uploading anyway."
-    notes = []
-    if facts["height"] < facts["width"]:
-        notes.append(f"not vertical ({facts['width']}x{facts['height']})")
-    if facts["duration"] > 180.5:
-        notes.append(f"{facts['duration']:.0f}s long, over 3 minutes")
-    if not notes:
         return ""
-    return "Uploading anyway: " + " and ".join(notes) + "."
+    if facts["duration"] > 180.5:
+        return f"Note: {facts['duration']:.0f}s long, over 3 minutes, so YouTube may treat it as a normal video."
+    return ""
+
+
+def _to_shorts_format(path: Path) -> tuple[Path, bool]:
+    """Convert a non-vertical video to 1080x1920. Returns (path, converted)."""
+    from .ig_encode import to_shorts_format
+
+    out = to_shorts_format(path)
+    return out, out != path
 
 
 def _ensure_ig_codecs(path: Path) -> Path:

@@ -32,8 +32,25 @@ def probe_facts(path: Path) -> dict:
             fps = float(num) / float(den)
     elif rate:
         fps = float(rate)
+    rotation = 0
+    for side in video.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                rotation = int(float(side["rotation"]))
+            except (TypeError, ValueError):
+                rotation = 0
+    if not rotation:
+        try:
+            rotation = int(float((video.get("tags") or {}).get("rotate") or 0))
+        except (TypeError, ValueError):
+            rotation = 0
+    width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
     return {
-        "width": int(video.get("width") or 0),
+        "width": width,
+        "height": height,
+        "rotation": rotation,
         "vcodec": str(video.get("codec_name") or ""),
         "profile": str(video.get("profile") or ""),
         "fps": fps,
@@ -98,6 +115,90 @@ def ensure_ig_codecs(path: Path) -> Path:
             "veryfast",
             "-crf",
             "23",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+    )
+    return dest
+
+
+SHORTS_WIDTH = 1080
+SHORTS_HEIGHT = 1920
+# 9:16 is 0.5625. Anything wider than 0.6 (4:5, square, landscape) is not Shorts-shaped.
+NON_VERTICAL_RATIO = 0.6
+
+
+def is_non_vertical(width: int, height: int) -> bool:
+    """True when the frame is not 9:16-ish (width/height > 0.6)."""
+    if width <= 0 or height <= 0:
+        return False
+    return width / height > NON_VERTICAL_RATIO
+
+
+def shorts_filter() -> str:
+    """Blurred, scaled-and-cropped copy as background; original fit to 1080 wide, centred."""
+    return (
+        f"[0:v]split=2[bg][fg];"
+        f"[bg]scale={SHORTS_WIDTH}:{SHORTS_HEIGHT}:force_original_aspect_ratio=increase,"
+        f"crop={SHORTS_WIDTH}:{SHORTS_HEIGHT},boxblur=20:2[bg];"
+        f"[fg]scale={SHORTS_WIDTH}:-2[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
+    )
+
+
+def to_shorts_format(path: Path) -> Path:
+    """Return a 1080x1920 copy of a non-vertical video, or the file itself when it is already vertical."""
+    try:
+        facts = probe_facts(path)
+    except Exception:
+        log.warning("could not probe %s for orientation", path)
+        return path
+    if not is_non_vertical(facts.get("width", 0), facts.get("height", 0)):
+        return path
+    dest = path.with_name(path.stem + "-shorts.mp4")
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    log.info("converting %s (%sx%s) to 1080x1920 Shorts format", path.name, facts.get("width"), facts.get("height"))
+    run_ffmpeg(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
+            "-i",
+            str(path),
+            "-filter_complex",
+            shorts_filter(),
+            "-map",
+            "[v]",
+            "-map",
+            "0:a?",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "main",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-threads",
+            "2",
             "-c:a",
             "aac",
             "-ar",
